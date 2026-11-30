@@ -1851,3 +1851,18 @@ input.rowcheck {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* 阅读窗：正文还没下载时的提示块 */
+.missingbody {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.missingbody .hint {
+  font-size: 11.5px;
+  color: var(--muted);
+}

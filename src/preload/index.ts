@@ -51,6 +51,12 @@ const api = {
       invoke('mails:markManyFlagged', ids, flagged),
     /** 批量移动到指定文件夹 */
     moveMany: (ids: number[], folderId: number) => invoke('mails:moveMany', ids, folderId),
+    /** 从垃圾箱还原到各自账户的收件箱 */
+    restoreToInbox: (ids: number[]) => invoke('mails:restoreToInbox', ids),
+    /** 为指定的邮件向服务器补下载正文 */
+    fetchBody: (ids: number[]) => invoke('mails:fetchBody', ids),
+    /** 撤回已发送：删除服务器「已发送」与本地副本（对方邮箱里的收不回来） */
+    recall: (ids: number[]) => invoke('mails:recall', ids),
     /** 在新窗口打开一封邮件 */
     openWindow: (mailId: number) => invoke('mails:openWindow', mailId),
     /** 弹出原生右键菜单，返回用户选择的动作 */

@@ -97,6 +97,11 @@ export interface MailSummary {
   unread: boolean
   flagged: boolean
   hasAttachments: boolean
+  /**
+   * 正文是否已经在本地。列表上「没收下来的」邮件只有头部，
+   * 阅读窗会显示「还没下载正文」，右键也能一键补下载。
+   */
+  hasBody: boolean
   /** 我回复过这封（列表上显示回复箭头） */
   replied: boolean
   /** 我转发过这封（列表上显示转发箭头） */

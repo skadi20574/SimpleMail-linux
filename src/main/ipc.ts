@@ -33,10 +33,12 @@ import * as repo from './db/repo'
 import { closeDb, getDb } from './db'
 import { appPaths } from './paths'
 import { guessImageType, hasRealAttachments } from '@shared/attachments'
+import { extraMailMenuActions } from '@shared/context-menu'
 import { closeMailWindow, openMailWindow } from './windows'
 import { loadSettings, saveSettings } from './settings'
 import { messageAttachmentDir, safeFilename } from './mail/attachments'
 import { sendMail, testSmtp } from './mail/smtp'
+import { fetchMailSource, recallOnServer } from './mail/imap'
 import {
   accountSupportsImap,
   appendToSent,
@@ -537,6 +539,10 @@ export function registerIpc(): void {
         allFlagged: boolean | null
         folders: { id: number; name: string; accountId: number }[]
         currentFolderId: number | null
+        /** 当前所在文件夹的角色（决定要不要出「还原」） */
+        currentFolderRole?: string | null
+        /** 选中的邮件里有没有「正文还没下载」的（决定要不要出「补下载正文」） */
+        anyMissingBody?: boolean
       }
     ): Promise<{ action: string; folderId?: number } | null> => {
       const { mailIds, allFlagged, folders, currentFolderId } = payload
@@ -553,6 +559,14 @@ export function registerIpc(): void {
         senders.size === 1
           ? folders.filter((f) => f.accountId === [...senders][0] && f.id !== currentFolderId)
           : []
+
+      // 哪些「按情况出现」的菜单项该出来，交给 shared 里的纯函数决定（可测）
+      const extras = extraMailMenuActions({
+        inTrash: payload.currentFolderRole === 'trash',
+        inSent: payload.currentFolderRole === 'sent',
+        multi,
+        anyMissingBody: Boolean(payload.anyMissingBody)
+      })
 
       const template: Electron.MenuItemConstructorOptions[] = [
         {
@@ -578,6 +592,32 @@ export function registerIpc(): void {
         { label: '回复', enabled: !multi, click: () => resolveOnce({ action: 'reply' }) },
         { label: '回复全部', enabled: !multi, click: () => resolveOnce({ action: 'replyAll' }) },
         { label: '转发', enabled: !multi, click: () => resolveOnce({ action: 'forward' }) },
+        // 垃圾箱里给一个明确的「还原」入口 —— 以前只能从「移动到」子菜单里
+        // 挑收件箱，很多人根本找不到，以为还原不了
+        ...(extras.includes('restore')
+          ? [
+              {
+                label: `还原到收件箱${suffix}`,
+                click: () => resolveOnce({ action: 'restore' })
+              }
+            ]
+          : []),
+        ...(extras.includes('recall')
+          ? [
+              {
+                label: '撤回这封邮件…',
+                click: () => resolveOnce({ action: 'recall' })
+              }
+            ]
+          : []),
+        ...(extras.includes('fetchBody')
+          ? [
+              {
+                label: `补下载正文${suffix}`,
+                click: () => resolveOnce({ action: 'fetchBody' })
+              }
+            ]
+          : []),
         { type: 'separator' },
         {
           label: '移动到',
@@ -643,6 +683,111 @@ export function registerIpc(): void {
   ipcMain.handle('mails:moveMany', (_e, ids: number[], folderId: number) =>
     moveMailsToFolder(ids, folderId)
   )
+
+  /**
+   * 从垃圾箱还原到收件箱。
+   *
+   * 一封一封按「它自己账户的收件箱」还原（多选时可能跨账户），
+   * 找不到收件箱的账户就建一个，不会因为一个账户异常就整批不动。
+   */
+  ipcMain.handle('mails:restoreToInbox', (_e, ids: number[]) => {
+    const outcome = { affected: 0, skipped: 0, errors: [] as string[] }
+    for (const id of ids ?? []) {
+      const mail = repo.getMail(id)
+      if (!mail) {
+        outcome.skipped++
+        continue
+      }
+      const inbox =
+        repo.findFolderByRole(mail.accountId, 'inbox') ??
+        repo.upsertFolder(mail.accountId, '收件箱', 'INBOX', 'inbox')
+      const r = moveMailsToFolder([id], inbox.id)
+      outcome.affected += r.affected
+      outcome.skipped += r.skipped
+      outcome.errors.push(...r.errors)
+    }
+    return outcome
+  })
+
+  /**
+   * 补下载正文：针对「这一封」去服务器取原文。
+   *
+   * 为什么需要单封的入口：整账户同步一次要跑完所有文件夹，用户看到某封
+   * 显示「还没下载正文」时想要的是立刻补上，而不是等下一轮。
+   */
+  ipcMain.handle('mails:fetchBody', async (_e, ids: number[]) => {
+    const result = { ok: 0, failed: 0, errors: [] as string[] }
+    for (const id of ids ?? []) {
+      const mail = repo.getMail(id)
+      if (!mail) {
+        result.failed++
+        continue
+      }
+      const account = repo.getAccount(mail.accountId)
+      const folder = repo.getFolder(mail.folderId)
+      if (!account || !folder) {
+        result.failed++
+        result.errors.push('邮件或文件夹不存在')
+        continue
+      }
+      if (account.isLocal || account.protocol !== 'imap') {
+        result.failed++
+        result.errors.push('这封邮件不是 IMAP 账户下载的，本机没有更多正文可补')
+        continue
+      }
+      const got = await fetchMailSource(account, folder.path, mail.uid, mail.messageId)
+      if (!got.source) {
+        result.failed++
+        result.errors.push(got.error ?? '取不到正文')
+        continue
+      }
+      try {
+        // uid 可能是刚刚按 Message-ID 搜回来的，补回去省得下次再搜
+        if (got.uid && got.uid !== mail.uid) repo.setMailUid(mail.id, got.uid)
+        await ingestSource(account, mail.id, got.source)
+        result.ok++
+      } catch (err) {
+        result.failed++
+        result.errors.push(err instanceof Error ? err.message : String(err))
+      }
+    }
+    return result
+  })
+
+  /**
+   * 撤回已发送的邮件。
+   *
+   * ⚠️ 只能删掉服务器「已发送」里的副本（以及本地副本）。
+   * 已经投递到对方邮箱的邮件**收不回来** —— 这是 SMTP/IMAP 协议的硬限制，
+   * 界面上必须先说清楚再让用户确认。
+   */
+  ipcMain.handle('mails:recall', async (_e, ids: number[]) => {
+    const result = { ok: 0, failed: 0, errors: [] as string[] }
+    for (const id of ids ?? []) {
+      const mail = repo.getMail(id)
+      if (!mail) {
+        result.failed++
+        continue
+      }
+      const account = repo.getAccount(mail.accountId)
+      const folder = repo.getFolder(mail.folderId)
+      if (!account || !folder) {
+        result.failed++
+        continue
+      }
+      let serverOk = true
+      if (!account.isLocal && account.protocol === 'imap' && mail.uid !== null) {
+        const r = await recallOnServer(account, folder.path, mail.uid)
+        serverOk = r.ok
+        if (!r.ok && r.error) result.errors.push(`服务器副本删除失败：${r.error}`)
+      }
+      // 本地副本一并删掉：撤回之后这封信不该还留在「已发送」里
+      deleteMailsPermanently([mail.id])
+      if (serverOk) result.ok++
+      else result.failed++
+    }
+    return result
+  })
 
   ipcMain.handle('mails:send', handleSend)
   ipcMain.handle('mails:saveDraft', handleSaveDraft)

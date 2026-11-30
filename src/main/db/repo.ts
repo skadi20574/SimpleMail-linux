@@ -517,6 +517,7 @@ interface MailRow {
   unread: number
   flagged: number
   has_attachments: number
+  has_body?: number
   replied_at?: number | null
   forwarded_at?: number | null
   source: string
@@ -543,6 +544,7 @@ function mapSummary(row: MailRow): MailSummary {
     unread: toBool(row.unread),
     flagged: toBool(row.flagged),
     hasAttachments: toBool(row.has_attachments),
+    hasBody: toBool(row.has_body ?? 1),
     replied: row.replied_at != null,
     forwarded: row.forwarded_at != null,
     size: row.size,
@@ -556,6 +558,7 @@ function mapSummary(row: MailRow): MailSummary {
 const SUMMARY_COLS = `m.id, m.account_id, m.folder_id, m.uid, m.message_id, m.subject,
   m.from_name, m.from_addr, m.to_text, m.date, m.snippet, m.unread, m.flagged,
   m.has_attachments, m.size, m.source, m.archive_tag,
+  CASE WHEN m.body_text <> '' OR m.body_html IS NOT NULL THEN 1 ELSE 0 END AS has_body,
   m.replied_at, m.forwarded_at, f.name AS folder_name,
   a.email AS account_email`
 
@@ -790,10 +793,72 @@ export function markManyFlagged(mailIds: number[], flagged: boolean): number {
 export function moveMany(mailIds: number[], folderId: number): number {
   if (!mailIds.length) return 0
   const marks = mailIds.map(() => '?').join(',')
+  /**
+   * ⚠️ uid 必须一起清成 NULL。
+   *
+   * IMAP 的 UID 是「每个文件夹各一套」—— 邮件从垃圾箱移回收件箱之后，
+   * 它身上那个 uid 是垃圾箱里的编号，在收件箱里指向的是**另一封邮件**。
+   * 以前这里没清，直接导致两个问题：
+   *   · 「补下载正文」按旧 uid 去取，取回来的是错的、或者说取不到（永远补不上）；
+   *   · 下一轮同步的信封阶段还会把它当成新邮件再插一遍。
+   * 清掉之后由信封阶段按 Message-ID 认领回来（见 adoptSyncedMail）。
+   */
   const res = getDb()
-    .prepare(`UPDATE mails SET folder_id = ?, updated_at = ? WHERE id IN (${marks})`)
+    .prepare(`UPDATE mails SET folder_id = ?, uid = NULL, updated_at = ? WHERE id IN (${marks})`)
     .run(folderId, now(), ...(mailIds as Param[]))
   return res.changes
+}
+
+/**
+ * 同步时空 uid 的邮件按 Message-ID 认领回服务器上的那封。
+ *
+ * 只认领 `uid IS NULL` 的邮件 —— 正常同步下来的邮件永远有 uid，
+ * 不会被这条路径抢走，所以不会出现「把两封不同邮件合并成一封」。
+ */
+export function adoptSyncedMail(input: {
+  id: number
+  folderId: number
+  uid: number
+  unread: boolean
+  flagged: boolean
+}): void {
+  getDb()
+    .prepare(
+      `UPDATE mails SET folder_id = ?, uid = ?, unread = ?, flagged = ?, updated_at = ?
+        WHERE id = ?`
+    )
+    .run(
+      input.folderId,
+      input.uid,
+      input.unread ? 1 : 0,
+      input.flagged ? 1 : 0,
+      now(),
+      input.id
+    )
+}
+
+/** 同一账户下某个 Message-ID 有几封（自检用：确认认领不会造出重复记录） */
+export function countMailsByMessageId(accountId: number, messageId: string): number {
+  const row = plain<{ c: number }>(
+    getDb()
+      .prepare('SELECT COUNT(*) AS c FROM mails WHERE account_id = ? AND message_id = ?')
+      .get(accountId, messageId)
+  )
+  return row?.c ?? 0
+}
+
+/** 找一个「同账户、同 Message-ID、且还没有 uid」的本地邮件（供上面的认领用） */
+export function findAdoptableMail(accountId: number, messageId: string): number | undefined {
+  const row = plain<{ id: number }>(
+    getDb()
+      .prepare(
+        `SELECT id FROM mails
+          WHERE account_id = ? AND message_id = ? AND uid IS NULL
+          ORDER BY id LIMIT 1`
+      )
+      .get(accountId, messageId)
+  )
+  return row?.id
 }
 
 export function deleteMail(id: number): void {

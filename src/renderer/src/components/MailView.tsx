@@ -1,8 +1,9 @@
-import { useMemo, useState } from 'react'
-import type { AttachmentMeta, MailDetail } from '../api'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { api, type AttachmentMeta, type MailDetail } from '../api'
 import { formatFullDate, formatSize, prepareHtmlBody, wrapHtmlDocument } from '../utils'
 import Icon from './Icon'
 import { isRealAttachment } from '@shared/attachments'
+import { externalUrlFromHref } from '@shared/mailto'
 
 interface Props {
   mail: MailDetail | null
@@ -15,11 +16,24 @@ interface Props {
   onSaveAttachment: (id: number) => void
   onRevealAttachment: (id: number) => void
   onToggleFlag: (mail: MailDetail) => void
+  /** 补下载正文（可选：独立读信窗口里没有这个入口） */
+  onFetchBody?: (mail: MailDetail) => void
 }
 
 export default function MailView(props: Props): JSX.Element {
   const { mail } = props
   const [showHeaders, setShowHeaders] = useState(false)
+  const frameRef = useRef<HTMLIFrameElement>(null)
+  /**
+   * 把「点击链接交给系统浏览器」的监听重新挂到 iframe 当前文档上。
+   *
+   * 为什么需要它单独存在：srcDoc 渲染会**换掉** iframe 里的 document，
+   * 早期挂在 about:blank 上的监听随之失效（表现为「链接点了没反应」）。
+   * 所以除了 effect 里挂一次，还要在 iframe 的 onLoad 里再挂一次 ——
+   * 那一刻拿到的才是真正装着正文的那个 document。
+   */
+  const attachLinkGuardRef = useRef<() => void>(() => {})
+
 
   const doc = useMemo(() => {
     if (!mail) return ''
@@ -30,6 +44,52 @@ export default function MailView(props: Props): JSX.Element {
     }
     return ''
   }, [mail, props.allowRemoteImages])
+
+  /**
+   * 让正文里的链接「点得动」。
+   *
+   * 正文是放在 `<iframe sandbox="allow-same-origin">` 里渲染的 —— 沙箱故意
+   * 不给 allow-scripts（邮件自带的脚本一律不许跑），也不给 allow-popups，
+   * 于是里面的 `<a>` 点了没反应，或者把阅读窗自己导航到网页上去。
+   *
+   * 解法：沙箱保留了 allow-same-origin，父窗口可以直接拿到 iframe 的
+   * document，于是在父窗口挂一个捕获阶段的 click 监听，拦下链接后交给
+   * 系统浏览器打开（mailto: 会走系统默认邮件程序，也就是本程序）。
+   * 这样既不用给 iframe 开脚本权限，也不用改 CSP。
+   */
+  useEffect(() => {
+    const frame = frameRef.current
+    if (!frame || !doc) return
+
+    const onClick = (e: MouseEvent): void => {
+      const target = e.target as HTMLElement | null
+      const anchor = target?.closest?.('a') as HTMLAnchorElement | null
+      if (!anchor) return
+      const url = externalUrlFromHref(anchor.getAttribute('href'))
+      // 不是外链（页内锚点、cid:、javascript: 之类）就什么都不做
+      if (!url) return
+      // 必须拦住默认行为：不拦的话 iframe 会自己导航到那个网页上，
+      // 阅读窗直接变成浏览器，邮件就被顶掉了
+      e.preventDefault()
+      e.stopPropagation()
+      void api.app.openExternal(url)
+    }
+
+    const attach = (): void => {
+      const docEl = frame.contentDocument
+      if (!docEl) return
+      // 同一个 (type, listener, capture) 重复添加是幂等的，重复调用无副作用
+      docEl.addEventListener('click', onClick, true)
+    }
+    attachLinkGuardRef.current = attach
+    // srcDoc 的内容在 load 之后才可访问；有的情况下 load 已经过去了，再补一次
+    frame.addEventListener('load', attach)
+    attach()
+    return () => {
+      frame.removeEventListener('load', attach)
+      frame.contentDocument?.removeEventListener('click', onClick, true)
+    }
+  }, [doc])
 
   if (!mail) {
     return (
@@ -158,13 +218,33 @@ export default function MailView(props: Props): JSX.Element {
       <div className="preview-body">
         {mail.bodyHtml ? (
           <iframe
+            ref={frameRef}
+            onLoad={() => attachLinkGuardRef.current()}
             title="邮件正文"
+            // 沙箱保留 allow-same-origin，父窗口才能拦下正文里的链接点击；
+            // 依然不给 allow-scripts —— 邮件自带的脚本一律不许跑
             sandbox="allow-same-origin"
             srcDoc={doc}
             referrerPolicy="no-referrer"
           />
         ) : (
-          <div className="preview-text">{mail.bodyText || '(此邮件还没有下载正文，联网后同步即可补齐)'}</div>
+          <div className="preview-text">
+            {mail.hasBody && mail.bodyText ? (
+              mail.bodyText
+            ) : (
+              <div className="missingbody">
+                <div>这封邮件的正文还没有下载到本机。</div>
+                {props.onFetchBody && (
+                  <button className="btn primary" onClick={() => props.onFetchBody?.(mail)}>
+                    立即补下载
+                  </button>
+                )}
+                <div className="hint">
+                  收件箱之外的文件夹（垃圾箱等）默认不自动补正文；也可以等下一轮同步自动补齐。
+                </div>
+              </div>
+            )}
+          </div>
         )}
       </div>
     </div>

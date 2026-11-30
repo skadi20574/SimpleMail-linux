@@ -223,3 +223,27 @@ export function buildMailto(req: Partial<MailtoRequest>): string {
   const head = `mailto:${(req.to ?? '').split(',').map((s) => enc(s.trim())).filter(Boolean).join(',')}`
   return params.length ? `${head}?${params.join('&')}` : head
 }
+
+/**
+ * 正文里的 `<a href>` → 真正要交给系统打开的地址。
+ *
+ * 返回 null 表示**不是**可打开的外链（`#anchor`、`cid:`、`javascript:` 之类），
+ * 调用方应该让这次点击照常发生/忽略。
+ *
+ * 为什么要单独抽出来：邮件里的链接写法很杂 —— 有写 `www.example.com` 的
+ * （没有协议），有写 `mailto:` 的，也有塞 `javascript:` 想钓鱼的。
+ * 判断逻辑放在这里，自检可以直接覆盖，不用真去点。
+ */
+export function externalUrlFromHref(href: string | null | undefined): string | null {
+  const raw = (href ?? '').trim()
+  if (!raw) return null
+  // 页内锚点不算外链
+  if (raw.startsWith('#')) return null
+  // 大小写不敏感地判断协议；没有协议但以 www. 开头的按 https 处理
+  if (/^https?:/i.test(raw)) return raw
+  if (/^mailto:/i.test(raw)) return raw
+  if (/^www\./i.test(raw)) return `https://${raw}`
+  // 其余一律不打开：javascript:、data:、file:、cid:、smattach: …
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return null
+  return null
+}

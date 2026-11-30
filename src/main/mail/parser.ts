@@ -103,6 +103,66 @@ export function repairRawHeaders(source: Buffer): Buffer {
   return Buffer.concat([rebuilt, source.subarray(headEnd)])
 }
 
+/**
+ * 收件人缺失时的回退。
+ *
+ * 有些邮件（群发、BCC 投递、某些中转服务器转出来的）**没有 To 头**，
+ * 于是列表和正文里「收件人」一栏是空的，看着像邮件不完整。
+ * 这时候按顺序回退：
+ *   1. `Delivered-To` —— 最终投递到的地址，最准；
+ *   2. `Received: ... for <addr>` —— 最后一跳的中转记录里写着收件人。
+ *
+ * 两者都只用于**显示**兜底：不会写回 To 头，也不会影响回复时的收件人计算
+ * （回复看的是 From）。
+ */
+export function toTextWithFallback(input: {
+  toText: string
+  deliveredTo?: string[]
+  received?: string[]
+}): string {
+  const direct = (input.toText ?? '').trim()
+  if (direct) return direct
+
+  // 1) Delivered-To：可能有多个（转发链），取第一个非空的
+  for (const v of input.deliveredTo ?? []) {
+    const t = (v ?? '').trim()
+    if (!t) continue
+    // 值是裸地址，个别服务器会带尖括号
+    return t.replace(/^<|>$/g, '').trim()
+  }
+
+  // 2) Received: from x by y for <someone@example.com>
+  for (const v of input.received ?? []) {
+    const m = /\bfor\s+<?([^\s<>;,:"]+@[^\s<>;,:"]+)>?/i.exec(v ?? '')
+    if (m) return m[1]
+  }
+
+  return ''
+}
+
+/** 从 mailparser 的 headers（值可能是字符串或数组）里取所有同名头的值 */
+function headerStrings(headers: unknown, name: string): string[] {
+  if (!headers || typeof headers !== 'object') return []
+  const get = (name2: string): unknown =>
+    typeof (headers as Map<string, unknown>).get === 'function'
+      ? (headers as Map<string, unknown>).get(name2)
+      : (headers as Record<string, unknown>)[name2]
+  const raw = get(name)
+  if (raw === undefined || raw === null) return []
+  const list = Array.isArray(raw) ? raw : [raw]
+  const out: string[] = []
+  for (const v of list) {
+    if (typeof v === 'string') out.push(v)
+    else if (v && typeof v === 'object') {
+      // mailparser 对 Received 这类头会给出 { value, params } 或 { text }
+      const obj = v as { value?: unknown; text?: unknown }
+      if (typeof obj.value === 'string') out.push(obj.value)
+      else if (typeof obj.text === 'string') out.push(obj.text)
+    }
+  }
+  return out
+}
+
 function addrListToString(
   value: { value?: { name?: string; address?: string }[] } | undefined
 ): string {
@@ -172,9 +232,17 @@ function manualParse(source: Buffer): ParsedMail {
   // 头部折行展开
   const unfolded = headerBlock.replace(/\r?\n[ \t]+/g, ' ')
   const headers = new Map<string, string>()
+  const receivedList: string[] = []
+  const deliveredList: string[] = []
   for (const line of unfolded.split(/\r?\n/)) {
     const m = /^([A-Za-z0-9-]+):\s*(.*)$/.exec(line)
-    if (m) headers.set(m[1].toLowerCase(), m[2].trim())
+    if (!m) continue
+    const key = m[1].toLowerCase()
+    const value = m[2].trim()
+    headers.set(key, value)
+    // 这两个头会出现多次，单值 Map 会把前面的覆盖掉，单独收集
+    if (key === 'received') receivedList.push(value)
+    if (key === 'delivered-to') deliveredList.push(value)
   }
 
   const subject = headers.get('subject') ?? ''
@@ -187,7 +255,11 @@ function manualParse(source: Buffer): ParsedMail {
     subject,
     fromName: fromMatch ? fromMatch[1].replace(/^"|"$/g, '').trim() : '',
     fromAddr: fromMatch ? fromMatch[2] : fromRaw,
-    toText: headers.get('to') ?? '',
+    toText: toTextWithFallback({
+      toText: headers.get('to') ?? '',
+      deliveredTo: deliveredList,
+      received: receivedList
+    }),
     ccText: headers.get('cc') ?? '',
     bccText: headers.get('bcc') ?? '',
     replyTo: headers.get('reply-to') ?? '',
@@ -244,7 +316,11 @@ export async function parseMessage(input: Buffer | string): Promise<ParsedMail> 
       subject: parsed.subject ?? '',
       fromName: from.name,
       fromAddr: from.addr,
-      toText: addrListToString(parsed.to as never),
+      toText: toTextWithFallback({
+        toText: addrListToString(parsed.to as never),
+        deliveredTo: headerStrings(parsed.headers, 'delivered-to'),
+        received: headerStrings(parsed.headers, 'received')
+      }),
       ccText: addrListToString(parsed.cc as never),
       bccText: addrListToString(parsed.bcc as never),
       replyTo: addrListToString(parsed.replyTo as never),

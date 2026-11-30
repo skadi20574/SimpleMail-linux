@@ -243,6 +243,21 @@ export async function syncAccount(account: Account, options: SyncOptions = {}): 
         }
 
         for (const row of rows) {
+          // 先看这封信是不是「本机移动过的」那封（uid 已被清空）：
+          // 是的话认领回来，不要插入一条重复记录
+          const adoptable =
+            row.messageId ? repo.findAdoptableMail(account.id, row.messageId) : undefined
+          if (adoptable) {
+            repo.adoptSyncedMail({
+              id: adoptable,
+              folderId: info.id,
+              uid: row.uid,
+              unread: row.unread,
+              flagged: row.flagged
+            })
+            if (row.uid > maxUid) maxUid = row.uid
+            continue
+          }
           const id = repo.insertMail({
             accountId: account.id,
             folderId: info.id,
@@ -588,6 +603,88 @@ export async function moveOnServer(
     }
   } catch {
     /* ignore */
+  } finally {
+    try {
+      await client.logout()
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * 取单封邮件的原文（用于「补下载正文」）。
+ *
+ * 和整账户同步不同，这里只为一封邮件开一次连接 —— 用户在阅读窗里看到
+ * 「还没下载正文」，点一下就该立刻补上，而不是等下一轮完整同步。
+ * uid 为 null 时（例如从别的文件夹移过来的、或者本机导入的）先按
+ * Message-ID 在服务器上搜一次，找到了就顺手把 uid 补回去。
+ */
+export async function fetchMailSource(
+  account: Account,
+  folderPath: string,
+  uid: number | null,
+  messageId: string | null
+): Promise<{ source: Buffer | null; uid: number | null; error?: string }> {
+  if (!accountSupportsImap(account)) return { source: null, uid, error: '该账户不是 IMAP' }
+  const client = makeClient(account)
+  try {
+    await client.connect()
+    const lock = await client.getMailboxLock(folderPath)
+    try {
+      let useUid = uid
+      if (useUid === null && messageId) {
+        // UID 是「每个文件夹各自一套」，移动过的邮件旧 UID 在别的文件夹里是错的。
+        // 按 Message-ID 搜回来最靠谱。
+        const found = await client.search({ header: { 'message-id': messageId } }, { uid: true })
+        if (Array.isArray(found) && found.length) useUid = Number(found[0])
+      }
+      if (useUid === null) return { source: null, uid: null, error: '找不到这封邮件在服务器上的位置' }
+      for await (const msg of client.fetch(String(useUid), { uid: true, source: true }, { uid: true })) {
+        if (msg.source) return { source: msg.source, uid: Number(msg.uid) }
+      }
+      return { source: null, uid: useUid, error: '服务器上没有返回这封邮件的内容' }
+    } finally {
+      lock.release()
+    }
+  } catch (err) {
+    return { source: null, uid, error: err instanceof Error ? err.message : String(err) }
+  } finally {
+    try {
+      await client.logout()
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * 在服务器上撤掉一封已发送的邮件。
+ *
+ * ⚠️ 这是「撤回」能做到的**上限**：只能把我方服务器「已发送」里的副本删掉。
+ * 已经投递到对方邮箱的邮件，SMTP/IMAP 协议层面没有任何办法收回
+ * （Exchange 那套「撤回」是私有扩展，公网邮箱不支持）。
+ * 界面上必须把这句话原样告诉用户，不能让人以为对方也看不见了。
+ */
+export async function recallOnServer(
+  account: Account,
+  folderPath: string,
+  uid: number
+): Promise<{ ok: boolean; error?: string }> {
+  if (!accountSupportsImap(account)) return { ok: false, error: '该账户不是 IMAP，无法操作服务器副本' }
+  const client = makeClient(account)
+  try {
+    await client.connect()
+    const lock = await client.getMailboxLock(folderPath)
+    try {
+      // 标记删除再 expunge：比 move 稳（有些服务器不允许移动到某些系统文件夹）
+      await client.messageDelete(String(uid), { uid: true })
+      return { ok: true }
+    } finally {
+      lock.release()
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
   } finally {
     try {
       await client.logout()

@@ -126,6 +126,13 @@ export default function App(): JSX.Element {
     accountId?: number
   }>({ open: false, mode: 'import' })
   const [composer, setComposer] = useState<ComposeInit | null>(null)
+  /** 通用确认框（撤回这类「要先讲清楚后果」的操作） */
+  const [confirmAction, setConfirmAction] = useState<{
+    title: string
+    message: React.ReactNode
+    confirmLabel: string
+    onConfirm: () => void
+  } | null>(null)
 
   const offsetRef = useRef(0)
   const searchRef = useRef<HTMLInputElement | null>(null)
@@ -808,6 +815,19 @@ export default function App(): JSX.Element {
     void api.mails.openWindow(mail.id)
   }
 
+  /** 阅读窗里点「立即补下载」 */
+  const fetchBodyFor = async (mail: MailDetail): Promise<void> => {
+    const r = await api.mails.fetchBody([mail.id])
+    if (r.ok) {
+      const fresh = await api.mails.get(mail.id)
+      if (fresh) setDetail(fresh)
+      notify('正文已补齐')
+      void loadMails(0, true)
+    } else {
+      notify(`没能补下载：${r.errors[0] ?? '服务器上没有这封邮件'}`)
+    }
+  }
+
   const handleRowContextMenu = async (mail: MailSummary, e: React.MouseEvent): Promise<void> => {
     e.preventDefault()
 
@@ -830,7 +850,10 @@ export default function App(): JSX.Element {
       allRead: targets.length ? targets.every((m) => !m.unread) : null,
       allFlagged: targets.length ? targets.every((m) => m.flagged) : null,
       folders: folders.map((f) => ({ id: f.id, name: f.name, accountId: f.accountId })),
-      currentFolderId: selectedFolderId
+      currentFolderId: selectedFolderId,
+      currentFolderRole: currentFolder?.role ?? null,
+      // 「正文还没下载」= 没有 HTML 正文、纯文本也是空的
+      anyMissingBody: targets.some((m) => !m.hasBody)
     })
     if (!result) return
 
@@ -862,6 +885,71 @@ export default function App(): JSX.Element {
         if (target) {
           reply(target, result.action === 'replyAll' ? 'replyAll' : result.action)
         }
+        return
+      }
+      case 'restore': {
+        const r = await api.mails.restoreToInbox(ids)
+        notify(
+          r.affected
+            ? `已还原 ${r.affected} 封到收件箱`
+            : `没有还原任何邮件${r.errors.length ? `：${r.errors[0]}` : ''}`
+        )
+        setSelectedIds(new Set())
+        setSelectedMailId(null)
+        setDetail(null)
+        await refreshAccountsAndFolders()
+        void loadMails(0, true)
+        return
+      }
+      case 'fetchBody': {
+        notify('正在向服务器补下载正文…')
+        const r = await api.mails.fetchBody(ids)
+        if (r.ok) {
+          notify(`已补下载 ${r.ok} 封邮件的正文`)
+          // 正文变了要重新取当前这封的详情
+          if (selectedMailId) {
+            const fresh = await api.mails.get(selectedMailId)
+            if (fresh) setDetail(fresh)
+          }
+          void loadMails(0, true)
+        } else {
+          notify(`没能补下载：${r.errors[0] ?? '服务器上没有这封邮件'}`)
+        }
+        await refreshAccountsAndFolders()
+        return
+      }
+      case 'recall': {
+        // 先把能做什么、不能做什么说清楚，再动手
+        setConfirmAction({
+          title: '撤回这封邮件',
+          confirmLabel: '仍然撤回',
+          message: (
+            <>
+              <b>已经投递到对方邮箱的邮件无法收回</b> —— 这是邮件协议本身的限制，
+              任何客户端都做不到。
+              <br />
+              <br />
+              这里能做的只有：删除服务器「已发送」里的这份副本，以及本机记录。
+              要让对方看不到，只能另外补发一封说明。
+            </>
+          ),
+          onConfirm: () => {
+            setConfirmAction(null)
+            void (async () => {
+              const r = await api.mails.recall(ids)
+              notify(
+                r.failed
+                  ? `撤回未完全成功：${r.errors[0] ?? '服务器拒绝了删除'}`
+                  : '已撤回：服务器与本机的副本已删除（对方邮箱里的邮件无法收回）'
+              )
+              setSelectedIds(new Set())
+              setSelectedMailId(null)
+              setDetail(null)
+              await refreshAccountsAndFolders()
+              void loadMails(0, true)
+            })()
+          }
+        })
         return
       }
       case 'move': {
@@ -1492,6 +1580,7 @@ export default function App(): JSX.Element {
                 onReply={(m) => reply(m, 'reply')}
                 onReplyAll={(m) => reply(m, 'replyAll')}
                 onForward={(m) => reply(m, 'forward')}
+                onFetchBody={(m) => void fetchBodyFor(m)}
                 onOpenAttachment={(id) => void api.attachments.open(id)}
                 onSaveAttachment={async (id) => {
                   const r = await api.attachments.saveAs(id)
@@ -1604,6 +1693,19 @@ export default function App(): JSX.Element {
             void (folderDialog.mode === 'create' ? doCreateFolder(value) : doRenameFolder(value))
           }
           onCancel={() => setFolderDialog(null)}
+        />
+      )}
+
+      {confirmAction && (
+        <ChoiceDialog
+          title={confirmAction.title}
+          message={confirmAction.message}
+          choices={[{ label: confirmAction.confirmLabel, value: 'yes', kind: 'danger' }]}
+          onChoose={(value) => {
+            if (value === 'yes') confirmAction.onConfirm()
+            else setConfirmAction(null)
+          }}
+          onCancel={() => setConfirmAction(null)}
         />
       )}
 

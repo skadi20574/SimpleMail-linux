@@ -613,6 +613,42 @@ function attachScreenshotHook(win: BrowserWindow): void {
                }
               })()
             `)
+            // 正文里的链接：点一下必须「交给系统浏览器」，而不是把阅读窗导航走。
+            // 判断依据用 dispatchEvent 的返回值 —— 处理器里调了 preventDefault
+            // 就会返回 false。这样不用去替换 openExternal（contextBridge 暴露的
+            // 对象是冻结的，赋值会静默失败，写成「计数」反而是假通过）。
+            try {
+              const linkCheck = await win.webContents.executeJavaScript(`
+                (async () => {
+                  const tick = () => new Promise(r => setTimeout(r, 120))
+                  const frame = document.querySelector('.preview-body iframe')
+                  if (!frame) return { error: '没有正文 iframe（当前邮件没有 HTML 正文？）' }
+                  for (let i = 0; i < 20 && !frame.contentDocument?.querySelector('a'); i++) await tick()
+                  const docEl = frame.contentDocument
+                  const anchors = docEl ? [...docEl.querySelectorAll('a')] : []
+                  if (!anchors.length) return { error: '正文里没有链接' }
+                  const out = []
+                  for (const a of anchors) {
+                    const ev = new MouseEvent('click', { bubbles: true, cancelable: true })
+                    const notPrevented = a.dispatchEvent(ev)
+                    out.push({
+                      href: a.getAttribute('href'),
+                      intercepted: notPrevented === false || ev.defaultPrevented
+                    })
+                  }
+                  return {
+                    links: out,
+                    // 阅读窗没有被导航走（网页没被塞进 iframe）
+                    stillOnApp:
+                      (docEl && docEl.querySelectorAll('a').length) === anchors.length
+                  }
+                })()
+              `)
+              console.log('[SimpleMail] 正文链接自检：', JSON.stringify(linkCheck))
+            } catch (err) {
+              console.log('[SimpleMail] 正文链接自检失败：', String(err))
+            }
+
             const failed = Object.entries(rich).filter(([, v]) => v !== true)
             console.log(
               '[SimpleMail] 富文本自检：',

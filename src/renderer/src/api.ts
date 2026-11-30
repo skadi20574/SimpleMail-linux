@@ -92,6 +92,12 @@ interface RawApi {
     markManyRead(ids: number[], unread: boolean): Promise<BatchOutcome>
     markManyFlagged(ids: number[], flagged: boolean): Promise<BatchOutcome>
     moveMany(ids: number[], folderId: number): Promise<BatchOutcome>
+    /** 从垃圾箱还原到各自账户的收件箱 */
+    restoreToInbox(ids: number[]): Promise<BatchOutcome>
+    /** 为指定的邮件向服务器补下载正文 */
+    fetchBody(ids: number[]): Promise<{ ok: number; failed: number; errors: string[] }>
+    /** 撤回已发送：删除服务器「已发送」与本地副本（对方邮箱里的收不回来） */
+    recall(ids: number[]): Promise<{ ok: number; failed: number; errors: string[] }>
     openWindow(mailId: number): Promise<{ ok: boolean }>
     contextMenu(payload: {
       mailIds: number[]
@@ -100,6 +106,10 @@ interface RawApi {
       allFlagged: boolean | null
       folders: { id: number; name: string; accountId: number }[]
       currentFolderId: number | null
+      /** 当前文件夹的角色：trash 时给「还原」，sent 时给「撤回」 */
+      currentFolderRole?: string | null
+      /** 选中的邮件里有没有正文还没下载的 */
+      anyMissingBody?: boolean
     }): Promise<{ action: string; folderId?: number } | null>
     remove(id: number): Promise<{ ok: boolean }>
     send(payload: ComposePayload): Promise<{ ok: boolean; error?: string; mailId?: number }>

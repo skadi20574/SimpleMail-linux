@@ -27,10 +27,12 @@ import iconv from 'iconv-lite'
 import { closeDb, getDb } from './db'
 import { openDatabase } from './db/sqlite'
 import { initSchema, migrate, SCHEMA_VERSION } from './db/schema'
-import { hasVisibleAttachments } from './mail/parser'
+import { hasVisibleAttachments, parseMessage, toTextWithFallback } from './mail/parser'
 import { guessImageType, hasRealAttachments, isRealAttachment } from '@shared/attachments'
 import { addressOf, excludeAddress, splitAddressList } from '@shared/address'
 import { groupByThread, threadKey } from '@shared/thread'
+import { externalUrlFromHref } from '@shared/mailto'
+import { extraMailMenuActions } from '@shared/context-menu'
 import { nextAfterDelete } from '@shared/mail-nav'
 import { checkDataDirTarget, legacyDataDir } from './data-dir'
 import * as repo from './db/repo'
@@ -3096,6 +3098,221 @@ Subject: 导出删除 ${i}`,
       check('标记测试邮件插入成功', false, 'insertMail 返回 null')
     }
   }
+
+  /* ---------- 25e. 收件人回退 / 垃圾箱还原 / 移动后清 uid ---------- */
+  section('25e. 收件人回退、垃圾箱还原、移动与 uid')
+
+  check(
+    '收件人回退：有 To 就用 To',
+    toTextWithFallback({ toText: 'a@x.com', deliveredTo: ['b@y.com'] }) === 'a@x.com'
+  )
+  check(
+    '收件人回退：没有 To 时用 Delivered-To',
+    toTextWithFallback({ toText: '', deliveredTo: ['b@y.com'] }) === 'b@y.com',
+    toTextWithFallback({ toText: '', deliveredTo: ['b@y.com'] })
+  )
+  check(
+    '收件人回退：Delivered-To 带尖括号也能剥掉',
+    toTextWithFallback({ toText: '  ', deliveredTo: ['<c@z.com>'] }) === 'c@z.com'
+  )
+  check(
+    '收件人回退：没有 Delivered-To 时用 Received 里的 for',
+    toTextWithFallback({
+      toText: '',
+      received: ['from mail.example.com by mx.example.org with ESMTP id 1A2B for <d@w.com>']
+    }) === 'd@w.com',
+    toTextWithFallback({
+      toText: '',
+      received: ['from mail.example.com by mx.example.org with ESMTP id 1A2B for <d@w.com>']
+    })
+  )
+  check(
+    '收件人回退：多个 Received 取第一个带 for 的',
+    toTextWithFallback({
+      toText: '',
+      received: ['from a by b id 1', 'from b by c for <e@v.com>', 'from c by d for <f@u.com>']
+    }) === 'e@v.com'
+  )
+  check(
+    '收件人回退：Delivered-To 优先于 Received',
+    toTextWithFallback({
+      toText: '',
+      deliveredTo: ['dt@x.com'],
+      received: ['by mx for <rcv@y.com>']
+    }) === 'dt@x.com'
+  )
+  check(
+    '收件人回退：都没有就还是空',
+    toTextWithFallback({ toText: '', deliveredTo: [], received: ['nothing here'] }) === ''
+  )
+
+  // 真解析一遍：头部没有 To、只有 Delivered-To 的邮件
+  {
+    const raw = Buffer.from(
+      [
+        'From: "群发系统" <noreply@list.example.com>',
+        'Delivered-To: real-user@example.org',
+        'Received: from mx.example.net by mx.example.org with ESMTP id ABC123',
+        '\tfor <real-user@example.org>; Mon, 1 Jan 2024 10:00:00 +0800',
+        'Subject: =?UTF-8?B?' + Buffer.from('没有收件人头的邮件', 'utf8').toString('base64') + '?=',
+        'Date: Mon, 1 Jan 2024 10:00:00 +0800',
+        'Message-ID: <no-to@simplemail.local>',
+        'MIME-Version: 1.0',
+        'Content-Type: text/plain; charset=UTF-8',
+        '',
+        '正文'
+      ].join('\r\n'),
+      'utf8'
+    )
+    const parsed = await parseMessage(raw)
+    check(
+      '真解析：没有 To 头时收件人回退成 Delivered-To',
+      parsed.toText === 'real-user@example.org',
+      JSON.stringify(parsed.toText)
+    )
+  }
+
+  // 只有 Received 里的 for（没有 Delivered-To）
+  {
+    const raw = Buffer.from(
+      [
+        'From: "系统" <sys@example.com>',
+        'Received: from a.example.net by mx.example.org with ESMTP id XYZ',
+        '\tfor <only-received@example.org>; Mon, 1 Jan 2024 10:00:00 +0800',
+        'Subject: only-received',
+        'Date: Mon, 1 Jan 2024 10:00:00 +0800',
+        'Message-ID: <only-received@simplemail.local>',
+        '',
+        '正文'
+      ].join('\r\n'),
+      'utf8'
+    )
+    const parsed = await parseMessage(raw)
+    check(
+      '真解析：只有 Received 时用 for 后面的地址',
+      parsed.toText === 'only-received@example.org',
+      JSON.stringify(parsed.toText)
+    )
+  }
+
+  // 垃圾箱还原 + 移动后 uid 必须清掉（UID 是每个文件夹各一套）
+  const rtAccount = repo.createAccount(
+    createAccountDraft({ email: 'restore@example.com', displayName: '还原测试' })
+  )
+  const rtInbox = repo.upsertFolder(rtAccount.id, '收件箱', 'INBOX', 'inbox')
+  const rtTrash = repo.upsertFolder(rtAccount.id, '垃圾箱', 'Trash', 'trash')
+  const rtId = repo.insertMail({
+    accountId: rtAccount.id,
+    folderId: rtInbox.id,
+    uid: 77,
+    messageId: 'restore-test@simplemail.local',
+    subject: '还原测试邮件',
+    fromName: '某人',
+    fromAddr: 'x@example.com',
+    toText: 'restore@example.com',
+    ccText: '',
+    bccText: '',
+    replyTo: '',
+    date: Date.now(),
+    bodyText: '正文',
+    bodyHtml: null,
+    rawHeaders: '',
+    size: 10,
+    unread: false,
+    flagged: false,
+    hasAttachments: false,
+    source: 'imap'
+  })
+  if (!rtId) {
+    check('还原测试邮件插入成功', false, 'insertMail 返回 null')
+  } else {
+    // 先删到垃圾箱
+    moveMailsToTrash([rtId])
+    const inTrash = repo.getMail(rtId)
+    check('移到垃圾箱后：所在文件夹变成垃圾箱', inTrash?.folderId === rtTrash.id)
+    check(
+      '移到垃圾箱后：uid 已清空（否则会拿着收件箱的编号去取正文）',
+      inTrash?.uid === null,
+      String(inTrash?.uid)
+    )
+
+    // 再还原回收件箱
+    const back = moveMailsToFolder([rtId], rtInbox.id)
+    check('还原回收件箱：affected = 1', back.affected === 1, String(back.affected))
+    const restored = repo.getMail(rtId)
+    check('还原后：回到收件箱', restored?.folderId === rtInbox.id)
+    check('还原后：邮件还在（没有被删掉）', Boolean(restored))
+    check(
+      '还原后：正文仍然完整',
+      restored?.bodyText === '正文',
+      JSON.stringify(restored?.bodyText)
+    )
+
+    // 信封阶段按 Message-ID 认领：模拟服务器又把这封信同步回来
+    const adoptable = repo.findAdoptableMail(rtAccount.id, 'restore-test@simplemail.local')
+    check('还原后：能被信封阶段按 Message-ID 认领', adoptable === rtId, String(adoptable))
+    repo.adoptSyncedMail({
+      id: rtId,
+      folderId: rtInbox.id,
+      uid: 501,
+      unread: false,
+      flagged: false
+    })
+    const adopted = repo.getMail(rtId)
+    check('认领后：uid 补回来了', adopted?.uid === 501, String(adopted?.uid))
+    check(
+      '认领后：邮箱里只有一封（没有插出重复记录）',
+      repo.countMailsByMessageId(rtAccount.id, 'restore-test@simplemail.local') === 1,
+      String(repo.countMailsByMessageId(rtAccount.id, 'restore-test@simplemail.local'))
+    )
+    check(
+      '认领后：不会再被重复认领',
+      repo.findAdoptableMail(rtAccount.id, 'restore-test@simplemail.local') === undefined
+    )
+  }
+
+  /* ---------- 25f. 右键菜单的分情况项 / 正文链接 ---------- */
+  section('25f. 右键菜单分情况项与正文链接')
+
+  const baseFlags = { inTrash: false, inSent: false, multi: false, anyMissingBody: false }
+  check(
+    '普通文件夹里不出现额外项',
+    extraMailMenuActions(baseFlags).length === 0,
+    extraMailMenuActions(baseFlags).join(',')
+  )
+  check(
+    '垃圾箱里出现「还原」',
+    extraMailMenuActions({ ...baseFlags, inTrash: true }).includes('restore')
+  )
+  check(
+    '已发送里出现「撤回」',
+    extraMailMenuActions({ ...baseFlags, inSent: true }).includes('recall')
+  )
+  check(
+    '多选时不给「撤回」（容易误操作）',
+    extraMailMenuActions({ ...baseFlags, inSent: true, multi: true }).includes('recall') === false
+  )
+  check(
+    '正文没下载时出现「补下载正文」',
+    extraMailMenuActions({ ...baseFlags, anyMissingBody: true }).includes('fetchBody')
+  )
+  check(
+    '垃圾箱里同时有正文缺失：两项都在',
+    extraMailMenuActions({ ...baseFlags, inTrash: true, anyMissingBody: true }).join(',') ===
+      'restore,fetchBody',
+    extraMailMenuActions({ ...baseFlags, inTrash: true, anyMissingBody: true }).join(',')
+  )
+
+  check('链接：http 原样返回', externalUrlFromHref('http://a.com/x') === 'http://a.com/x')
+  check('链接：https 原样返回', externalUrlFromHref('https://a.com/x?y=1') === 'https://a.com/x?y=1')
+  check('链接：没有协议的 www. 补成 https', externalUrlFromHref('www.a.com/x') === 'https://www.a.com/x')
+  check('链接：mailto 保留', externalUrlFromHref('mailto:a@b.com') === 'mailto:a@b.com')
+  check('链接：页内锚点不当作外链', externalUrlFromHref('#section2') === null)
+  check('链接：javascript: 一律不打开', externalUrlFromHref('javascript:alert(1)') === null)
+  check('链接：data: 不打开', externalUrlFromHref('data:text/html,x') === null)
+  check('链接：file: 不打开', externalUrlFromHref('file:///etc/passwd') === null)
+  check('链接：cid: 图片引用不当作链接', externalUrlFromHref('cid:abc@x') === null)
+  check('链接：空与 null 安全', externalUrlFromHref('') === null && externalUrlFromHref(null) === null)
 
   /* ---------- 25. mailto: 链接解析（系统邮件程序） ---------- */
   //
